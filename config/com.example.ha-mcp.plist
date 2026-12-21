@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Example launchd agent (macOS). Replace the two paths, copy to ~/Library/LaunchAgents/, then:
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.ha-mcp.plist -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.example.ha-mcp</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/node</string>
+    <string>/path/to/home-assistant-mcp/dist/main.js</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>/path/to/home-assistant-mcp/logs/server.log</string>
+  <key>StandardErrorPath</key><string>/path/to/home-assistant-mcp/logs/server.log</string>
+</dict>
+</plist>

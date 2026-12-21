@@ -1,0 +1,5 @@
+{
+  "deny_entities": ["switch.example_server_*"],
+  "confirm_entities": ["climate.*", "cover.example_awning"],
+  "allow_entities": []
+}

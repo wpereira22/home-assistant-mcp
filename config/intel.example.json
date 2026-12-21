@@ -1,0 +1,13 @@
+{
+  "quiet_hours": [0, 6],
+  "offline_min_minutes": 30,
+  "open_minutes": 10,
+  "empty_room_minutes": 20,
+  "battery_low_pct": 20,
+  "humidity_high_pct": 65,
+  "max_flags": 8,
+  "history_days": 7,
+  "plan_ttl_minutes": 10,
+  "ignore_entities": ["sensor.example_noisy_*"],
+  "ignore_kinds": []
+}

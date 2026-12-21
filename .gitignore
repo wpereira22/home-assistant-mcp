@@ -1,0 +1,16 @@
+node_modules/
+dist/
+logs/
+backups/
+*.log
+.env
+*.env
+!config/ha-mcp.env.example
+connector.json
+policy.json
+intel.json
+.ha_token
+*.bak*
+.DS_Store
+.vite/
+coverage/
