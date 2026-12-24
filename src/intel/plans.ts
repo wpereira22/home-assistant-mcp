@@ -7,6 +7,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { audit } from '../audit.js';
 import { executeAction, verdictFor } from '../actions.js';
+import { LIMITS } from '../config.js';
 import { currentCtx } from '../context.js';
 import { describe, norm, type EntityView, type Home } from '../home.js';
 import type { Deps } from '../toolkit.js';
@@ -312,6 +313,8 @@ export function buildPlan(snap: Snap, _deps: Deps, args: PlanArgs): { ok: true; 
   const cut = ordered.slice(cfg.plan_max_steps);
   for (const s of cut) b.skipped.push({ what: s.label, why: `the plan is capped at ${cfg.plan_max_steps} steps; ask for this separately`, entity_ids: s.entity_ids });
   const steps = ordered.slice(0, cfg.plan_max_steps).map((s, i) => ({ ...s, id: `s${i + 1}` }));
+  const reach = new Set(steps.flatMap((s) => (s.optional ? [] : s.entity_ids))).size;
+  if (reach > LIMITS.bulkConfirm) b.notes.push(`Altogether this plan changes ${reach} entities. Say that number when you read it back.`);
   const now = snap.now, exp = now + cfg.plan_ttl_minutes * 60_000;
   const plan: Plan = { id: newPlanId(exp), intent, said, room: room?.name ?? null, created_at: new Date(now).toISOString(), expires_at: new Date(exp).toISOString(), steps, skipped: b.skipped, notes: b.notes, suggestions: [...new Set(b.suggestions)], client: currentCtx().client };
   if (!steps.length) return { ok: true, plan, stored: false };

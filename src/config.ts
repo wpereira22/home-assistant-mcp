@@ -56,7 +56,18 @@ export const QUIET_HOURS: [number, number] = (() => {
 export const EXTRA_CONFIRM_DOMAINS: string[] = (env.HA_MCP_CONFIRM_DOMAINS || '').split(',').map((s) => s.trim().toLowerCase()).filter((s) => /^[a-z][a-z0-9_]*$/.test(s));
 /** The to-do list ha_todo uses when none is named (matched by name, or as todo.<name>). */
 export const DEFAULT_TODO_LIST = (env.HA_MCP_DEFAULT_TODO_LIST || 'Tasks').trim();
-export const VERSION = '2.0.0';
+/**
+ * Which tools ask the chat client to draw a card. A client decides that from the tool list, before it sees any result, so
+ * one result cannot opt out: the choice is made per tool here.
+ *   actions (default)  tools that change something, plans, and ha_show; a plain read draws nothing
+ *   all                every tool, as before 2.1
+ *   none               no cards at all
+ * One connection can choose for itself with ?cards=none on the endpoint URL or the header x-ha-mcp-cards.
+ */
+export type CardMode = 'actions' | 'all' | 'none';
+export const cardMode = (v: unknown): CardMode | undefined => { const s = String(v ?? '').trim().toLowerCase(); return s === 'actions' || s === 'all' || s === 'none' ? s : undefined; };
+export const CARDS: CardMode = cardMode(env.HA_MCP_CARDS) ?? 'actions';
+export const VERSION = '2.1.0';
 
 const MIN = 60_000, HOUR = 3_600_000;
 export type Rule = [count: number, windowMs: number];

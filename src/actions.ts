@@ -2,8 +2,8 @@
 import { LIMITS, READ_ONLY } from './config.js';
 import { Limiter } from './ratelimit.js';
 import { currentCtx } from './context.js';
-import { audit, assertAuditWritable, newWriteId } from './audit.js';
-import { classify, checkConfirmToken, issueConfirmToken, type Verdict } from './safety.js';
+import { audit, assertAuditWritable, clean, newWriteId } from './audit.js';
+import { classify, checkConfirmToken, issueConfirmToken, spendConfirmToken, type Verdict } from './safety.js';
 import { describe, domainOf, type EntityView, type Home } from './home.js';
 import type { HaState } from './ha/types.js';
 
@@ -72,11 +72,26 @@ function waitForSettle(home: Home, ids: string[], maxMs: number): Promise<void> 
   });
 }
 
-export async function executeAction(home: Home, req: ActionRequest): Promise<ActionResult> {
+/** Services whose effect depends on the state they start from: a yes to "toggle" is a yes to the direction the person was shown. */
+const FLIPS = /^toggle|^media_play_pause$/;
+/** What a confirmation is bound to: the exact call, why it needed a yes and, for a toggle, the state it was shown in. */
+function boundTo(home: Home, req: ActionRequest, verdict: Verdict): Record<string, unknown> {
+  const entities = req.entities.map((e) => e.entity_id).sort();
+  return {
+    domain: req.domain, service: req.service, entities, data: req.data ?? {}, reasons: verdict.level === 'confirm' ? [...verdict.reasons].sort() : [],
+    ...(FLIPS.test(req.service) ? { from: entities.map((id) => home.ha.states.get(id)?.state ?? null) } : {}),
+  };
+}
+const withData = (data: Record<string, any>) => { if (!Object.keys(data).length) return ''; const s = JSON.stringify(clean(data)); return ` with ${s.length > 700 ? s.slice(0, 700) + '…' : s}`; };
+/** Handed only from executeBatch to executeAction, never built from tool input: the batch already passed the limits, and maybe got its yes. */
+interface Passed { limits: true; confirmed: boolean }
+
+export async function executeAction(home: Home, req: ActionRequest): Promise<ActionResult> { return run(home, req); }
+
+async function run(home: Home, req: ActionRequest, passed?: Passed): Promise<ActionResult> {
   const data = req.data ?? {};
   const action = `${req.domain}.${req.service}`;
   const ids = req.entities.map((e) => e.entity_id).sort();
-  const bound = { domain: req.domain, service: req.service, entities: ids, data };
   const before: Record<string, any> = {}; for (const e of req.entities) before[e.entity_id] = snapshotOf(home.ha.states.get(e.entity_id));
   const pre = (): Change[] => req.entities.map((e) => ({ entity_id: e.entity_id, name: e.name, before: describe(e), after: describe(e), changed: false }));
   const base = { tool: req.tool, action, entities: ids, data, note: req.note };
@@ -87,25 +102,27 @@ export async function executeAction(home: Home, req: ActionRequest): Promise<Act
     return { status: 'blocked', action, summary: `Blocked: ${verdict.reason}.`, changes: pre(), reasons: [verdict.reason], write_id };
   }
   const sensitive = verdict.level === 'confirm';
-  if (req.dry_run || (sensitive && !req.confirm)) {
+  const bound = boundTo(home, req, verdict);
+  if (req.dry_run || (sensitive && !req.confirm && !passed?.confirmed)) {
     const t = issueConfirmToken(bound);
     const write_id = audit({ ...base, result: 'preview', sensitive, before });
     const who = req.entities.length ? req.entities.map((e) => `${e.name} (${e.entity_id}, now ${describe(e)})`).slice(0, 12).join('; ') + (req.entities.length > 12 ? `; +${req.entities.length - 12} more` : '') : 'no specific entity';
     return sensitive
       ? { status: 'needs_confirmation', action, changes: pre(), reasons: verdict.reasons, confirm_token: t.token, expires_at: t.expiresAt, write_id,
-          summary: `NOT DONE. ${action} on ${who} needs confirmation because ${verdict.reasons.join('; ')}. Tell the person exactly what will happen and get a clear yes; then repeat this same call with confirm=true and confirm_token="${t.token}" (valid 5 minutes).` }
-      : { status: 'preview', action, changes: pre(), confirm_token: t.token, expires_at: t.expiresAt, write_id, summary: `Preview only (dry_run): would call ${action} on ${who}${Object.keys(data).length ? ' with ' + JSON.stringify(data) : ''}. Nothing changed.` };
+          summary: `NOT DONE. ${action} on ${who}${withData(data)} needs confirmation because ${verdict.reasons.join('; ')}. Tell the person exactly what will happen and get a clear yes; then repeat this same call with confirm=true and confirm_token="${t.token}" (valid 5 minutes).` }
+      : { status: 'preview', action, changes: pre(), confirm_token: t.token, expires_at: t.expiresAt, write_id, summary: `Preview only (dry_run): would call ${action} on ${who}${withData(data)}. Nothing changed.` };
   }
-  if (sensitive) {
-    const chk = checkConfirmToken(req.confirm_token, bound);
+  const byToken = sensitive && !passed?.confirmed;
+  if (byToken) {
+    const chk = checkConfirmToken(req.confirm_token, bound, Date.now(), false);
     if (!chk.ok) { audit({ ...base, result: 'blocked', sensitive, error: chk.error }); return { status: 'blocked', action, summary: `Not done: ${chk.error}.`, changes: pre(), error: chk.error }; }
   }
-  const ctx = currentCtx();
-  if (writeClient.limited(ctx.client) || writeGlobal.limited('g') || (sensitive && sensitiveGlobal.limited('g'))) {
+  if (!passed?.limits && overLimit(sensitive)) {
     audit({ ...base, result: 'rate_limited', sensitive });
     return { status: 'rate_limited', action, summary: 'Rate limited: too many writes; wait a minute and try again.', changes: pre() };
   }
   assertAuditWritable();
+  if (byToken) spendConfirmToken(req.confirm_token);
   const write_id = newWriteId();
   const t0 = Date.now();
   try {
@@ -138,21 +155,61 @@ export async function executeAction(home: Home, req: ActionRequest): Promise<Act
   }
 }
 
+const overLimit = (sensitive: boolean) => writeClient.limited(currentCtx().client) || writeGlobal.limited('g') || (sensitive && sensitiveGlobal.limited('g'));
+
+/**
+ * Several calls that make up one request (an undo, a mixed ha_control). They stand or fall together: when any part is
+ * sensitive, or all parts add up past the bulk limit, nothing runs until one yes covers the whole list, and a denied part
+ * stops the rest. A batch counts as one write against the limits, so an undo is not cut off half way.
+ */
+export async function executeBatch(home: Home, reqs: ActionRequest[], c: { confirm?: boolean; confirm_token?: string; dry_run?: boolean }): Promise<ActionResult[]> {
+  if (reqs.length === 1) return [await run(home, { ...reqs[0]!, ...c })];
+  if (c.dry_run) { const out: ActionResult[] = []; for (const r of reqs) out.push(await run(home, { ...r, dry_run: true })); return out; }
+  const verdicts = reqs.map((r) => verdictFor(home, r));
+  const line = (r: ActionRequest) => `${r.domain}.${r.service} on ${r.entities.slice(0, 8).map((e) => `${e.name} (${e.entity_id}, now ${describe(e)})`).join('; ')}${r.entities.length > 8 ? `; +${r.entities.length - 8} more` : ''}${withData(r.data ?? {})}`;
+  const same = (r: ActionRequest) => r.entities.map((e) => ({ entity_id: e.entity_id, name: e.name, before: describe(e), after: describe(e), changed: false }));
+  const all = (status: ActionResult['status'], why: string, extra: (i: number) => Partial<ActionResult> = () => ({})): ActionResult[] => reqs.map((r, i) => ({ status, action: `${r.domain}.${r.service}`, summary: why, changes: same(r), ...extra(i) }));
+  const log = (result: 'preview' | 'blocked' | 'rate_limited', error?: string) => { for (const r of reqs) audit({ tool: r.tool, action: `${r.domain}.${r.service}`, entities: r.entities.map((e) => e.entity_id).sort(), data: r.data ?? {}, note: r.note, result, sensitive: true, error }); };
+
+  const denied = verdicts.find((v) => v.level === 'deny');
+  if (denied?.level === 'deny') { log('blocked', denied.reason); return all('blocked', `Blocked: ${denied.reason}. Nothing in this call was run.`, () => ({ error: denied.reason, reasons: [denied.reason] })).slice(0, 1); }
+  const reasons = verdicts.flatMap((v) => (v.level === 'confirm' ? v.reasons : []));
+  const touched = new Set(reqs.flatMap((r) => r.entities.map((e) => e.entity_id))).size;
+  if (touched > LIMITS.bulkConfirm) reasons.push(`this touches ${touched} entities in ${reqs.length} steps (more than ${LIMITS.bulkConfirm})`);
+  const why = [...new Set(reasons)];
+  if (why.length) {
+    const bound = { op: 'batch', parts: reqs.map((r, i) => boundTo(home, r, verdicts[i]!)), reasons: [...why].sort() };
+    if (!c.confirm) {
+      const t = issueConfirmToken(bound); log('preview');
+      const head = `NOT DONE. These ${reqs.length} steps go together and need one confirmation because ${why.join('; ')}. Tell the person exactly what will happen and get a clear yes; then repeat this same call with confirm=true and confirm_token="${t.token}" (valid 5 minutes).`;
+      return all('needs_confirmation', '', (i) => ({ summary: `${i ? '' : head + '\n'}${i + 1}. ${line(reqs[i]!)}`, reasons: why, confirm_token: t.token, expires_at: t.expiresAt }));
+    }
+    const chk = checkConfirmToken(c.confirm_token, bound, Date.now(), false);
+    if (!chk.ok) { log('blocked', chk.error); return all('blocked', `Not done: ${chk.error}.`, () => ({ error: chk.error })).slice(0, 1); }
+  }
+  if (overLimit(why.length > 0)) { log('rate_limited'); return all('rate_limited', 'Rate limited: too many writes; wait a minute and try again.').slice(0, 1); }
+  assertAuditWritable();
+  if (why.length) spendConfirmToken(c.confirm_token);
+  const out: ActionResult[] = [];
+  for (const r of reqs) out.push(await run(home, r, { limits: true, confirmed: why.length > 0 }));
+  return out;
+}
+
 /**
  * The same gate executeAction applies, for confirmed writes that are not service calls (automation config, entity registry):
  * read-only mode, then the per-client, global and sensitive rate limits. Returns why the write may not run, or null.
  */
 export function writeGate(sensitive = true): { status: 'blocked' | 'rate_limited'; error: string } | null {
   if (READ_ONLY) return { status: 'blocked', error: 'this server is in read-only mode (HA_MCP_READONLY=1)' };
-  const ctx = currentCtx();
-  if (writeClient.limited(ctx.client) || writeGlobal.limited('g') || (sensitive && sensitiveGlobal.limited('g'))) return { status: 'rate_limited', error: 'too many writes; wait a minute and try again' };
+  if (overLimit(sensitive)) return { status: 'rate_limited', error: 'too many writes; wait a minute and try again' };
   return null;
 }
 
-/** The service calls that put one entity back to a recorded snapshot. */
-export function restorePlan(entityId: string, prior: Record<string, any> | null): { domain: string; service: string; data: Record<string, any> }[] {
+/** The service calls that put one entity back to a recorded snapshot. With `now`, only the settings that differ are sent. */
+export function restorePlan(entityId: string, prior: Record<string, any> | null, now?: Record<string, any> | null): { domain: string; service: string; data: Record<string, any> }[] {
   if (!prior || prior.state === 'unavailable' || prior.state === 'unknown') return [];
   const d = domainOf(entityId); const on = prior.state === 'on';
+  const differs = (...keys: string[]) => !now || keys.some((k) => now[k] !== prior[k]);
   switch (d) {
     case 'light': {
       if (!on) return [{ domain: 'light', service: 'turn_off', data: {} }];
@@ -170,36 +227,45 @@ export function restorePlan(entityId: string, prior: Record<string, any> | null)
     case 'switch': case 'input_boolean': case 'automation': case 'siren': case 'remote': case 'humidifier':
       return [{ domain: d, service: on ? 'turn_on' : 'turn_off', data: {} }];
     case 'fan': return on ? [{ domain: 'fan', service: 'turn_on', data: prior.percentage != null ? { percentage: prior.percentage } : {} }] : [{ domain: 'fan', service: 'turn_off', data: {} }];
-    case 'cover': return typeof prior.current_position === 'number' ? [{ domain: 'cover', service: 'set_cover_position', data: { position: prior.current_position } }] : [{ domain: 'cover', service: prior.state === 'closed' ? 'close_cover' : 'open_cover', data: {} }];
+    case 'cover': return typeof prior.current_position === 'number' ? [{ domain: 'cover', service: 'set_cover_position', data: { position: prior.current_position } }] : [{ domain: 'cover', service: ['closed', 'closing'].includes(prior.state) ? 'close_cover' : 'open_cover', data: {} }];
     case 'climate': {
-      const calls = [{ domain: 'climate', service: 'set_hvac_mode', data: { hvac_mode: prior.state } as Record<string, any> }];
-      if (prior.temperature != null) calls.push({ domain: 'climate', service: 'set_temperature', data: { temperature: prior.temperature } });
+      const calls: { domain: string; service: string; data: Record<string, any> }[] = differs('state') ? [{ domain: 'climate', service: 'set_hvac_mode', data: { hvac_mode: prior.state } }] : [];
+      if (!differs('state', 'temperature', 'target_temp_low', 'target_temp_high')) { /* the target is already right */ }
+      else if (prior.temperature != null) calls.push({ domain: 'climate', service: 'set_temperature', data: { temperature: prior.temperature } });
       else if (prior.target_temp_low != null && prior.target_temp_high != null) calls.push({ domain: 'climate', service: 'set_temperature', data: { target_temp_low: prior.target_temp_low, target_temp_high: prior.target_temp_high } });
-      if (prior.preset_mode) calls.push({ domain: 'climate', service: 'set_preset_mode', data: { preset_mode: prior.preset_mode } });
+      if (prior.preset_mode && differs('preset_mode')) calls.push({ domain: 'climate', service: 'set_preset_mode', data: { preset_mode: prior.preset_mode } });
       return calls;
     }
     case 'media_player': {
       const calls: { domain: string; service: string; data: Record<string, any> }[] = [];
-      if (typeof prior.volume_level === 'number') calls.push({ domain: 'media_player', service: 'volume_set', data: { volume_level: prior.volume_level } });
-      if (typeof prior.is_volume_muted === 'boolean') calls.push({ domain: 'media_player', service: 'volume_mute', data: { is_volume_muted: prior.is_volume_muted } });
+      if (typeof prior.volume_level === 'number' && differs('volume_level')) calls.push({ domain: 'media_player', service: 'volume_set', data: { volume_level: prior.volume_level } });
+      if (typeof prior.is_volume_muted === 'boolean' && differs('is_volume_muted')) calls.push({ domain: 'media_player', service: 'volume_mute', data: { is_volume_muted: prior.is_volume_muted } });
       return calls;
     }
     case 'input_number': case 'number': return [{ domain: d, service: 'set_value', data: { value: Number(prior.state) } }];
     case 'input_select': case 'select': return [{ domain: d, service: 'select_option', data: { option: prior.state } }];
     case 'input_text': case 'text': return [{ domain: d, service: 'set_value', data: { value: prior.state } }];
-    case 'lock': return [{ domain: 'lock', service: prior.state === 'locked' ? 'lock' : 'unlock', data: {} }];
+    // caught mid-turn, the state says where it was going; jammed says nothing, and an unlock must never be a guess
+    case 'lock': return ['locked', 'locking'].includes(prior.state) ? [{ domain: 'lock', service: 'lock', data: {} }] : ['unlocked', 'unlocking', 'open', 'opening'].includes(prior.state) ? [{ domain: 'lock', service: 'unlock', data: {} }] : [];
     default: return [];
   }
 }
 
-/** True when the live state matches a snapshot closely enough to call it restored. */
-export function matchesSnapshot(now: Record<string, any> | null, prior: Record<string, any> | null): boolean {
+/** Settings that undo puts back, with how far apart two readings may be and still count as the same. */
+const RESTORED: Record<string, [string, number][]> = {
+  climate: [['temperature', 0.1], ['target_temp_low', 0.1], ['target_temp_high', 0.1], ['preset_mode', 0]],
+  media_player: [['volume_level', 0.011], ['is_volume_muted', 0]],
+  cover: [['current_position', 2]], fan: [['percentage', 2]],
+};
+const COLOUR: Record<string, [string, number]> = { color_temp: ['color_temp_kelvin', 60], xy: ['xy_color', 0.02], hs: ['hs_color', 2], rgb: ['rgb_color', 4], rgbw: ['rgbw_color', 4], rgbww: ['rgbww_color', 4] };
+const near = (a: unknown, b: unknown, tol: number): boolean => (Array.isArray(b) ? Array.isArray(a) && a.length === b.length && b.every((x, i) => near(a[i], x, tol)) : typeof b === 'number' ? typeof a === 'number' && Math.abs(a - b) <= tol : a === b);
+/** True when everything undo could put back already matches the snapshot. Playback is not one of those things, so a player is judged by its volume alone. */
+export function matchesSnapshot(now: Record<string, any> | null, prior: Record<string, any> | null, domain = 'light'): boolean {
   if (!now || !prior) return now === prior;
-  if (now.state !== prior.state) return false;
-  if (prior.state !== 'on') return true;
-  if (typeof prior.brightness === 'number' && Math.abs((now.brightness ?? -99) - prior.brightness) > 3) return false;
+  if (domain !== 'media_player' && now.state !== prior.state) return false;
+  if ((RESTORED[domain] ?? []).some(([k, tol]) => prior[k] !== undefined && !near(now[k], prior[k], tol))) return false;
+  if (domain !== 'light' || prior.state !== 'on') return true;
+  if (typeof prior.brightness === 'number' && !near(now.brightness, prior.brightness, 3)) return false;
   if (prior.color_mode && now.color_mode !== prior.color_mode) return false;
-  if (prior.color_mode === 'color_temp' && Math.abs((now.color_temp_kelvin ?? 0) - prior.color_temp_kelvin) > 60) return false;
-  if (prior.color_mode === 'xy' && Array.isArray(prior.xy_color) && Array.isArray(now.xy_color) && (Math.abs(now.xy_color[0] - prior.xy_color[0]) > 0.02 || Math.abs(now.xy_color[1] - prior.xy_color[1]) > 0.02)) return false;
-  return true;
+  const c = COLOUR[prior.color_mode]; return !c || prior[c[0]] === undefined || near(now[c[0]], prior[c[0]], c[1]);
 }

@@ -10,7 +10,7 @@ export type Verdict = { level: 'allow' } | { level: 'confirm'; reasons: string[]
 export interface PlannedAction { domain: string; service: string; entities: EntityView[]; data: Record<string, any> }
 
 /** Services that are never exposed through this server (arbitrary code, host control, data loss). */
-const DENY_DOMAINS = new Set(['shell_command', 'python_script', 'pyscript', 'hassio', 'rest_command', 'command_line', 'recorder', 'backup', 'system_log', 'logger', 'ffmpeg', 'profiler', 'cloud', 'mqtt']);
+const DENY_DOMAINS = new Set(['shell_command', 'python_script', 'pyscript', 'hassio', 'rest_command', 'command_line', 'recorder', 'backup', 'system_log', 'logger', 'ffmpeg', 'profiler', 'cloud', 'mqtt', 'downloader']);
 /** The only Supervisor (hassio) services allowed: restart, start or stop one add-on named by its slug, each after a clear yes. Every other hassio.* stays refused. */
 const HASSIO_ADDON_CONFIRM = new Set(['hassio.addon_restart', 'hassio.addon_start', 'hassio.addon_stop', 'hassio.app_restart', 'hassio.app_start', 'hassio.app_stop']); // app_* is HA 2026's new name for the same calls
 const ADDON_SLUG = /^[a-z0-9_]{1,80}$/;
@@ -21,18 +21,29 @@ const CONFIRM_SERVICES = new Set(['homeassistant.restart', 'homeassistant.reload
   // these create or change what a scene or group contains, so their real targets are not the entities the call names
   'scene.create', 'scene.delete', 'group.set', 'group.remove']);
 /** Domains that hand free text to another assistant, which then acts with its own permissions: always a clear yes first. */
-const CONFIRM_ANY_DOMAINS = new Set(['conversation', 'ai_task']);
+const CONFIRM_ANY_DOMAINS = new Set(['conversation', 'ai_task', 'google_assistant_sdk', 'alexa_devices', 'openai_conversation', 'google_generative_ai_conversation']);
+/** Domains that talk to a radio or a board directly. The target is an address or a user-written action, so these rules cannot see what it reaches. */
+const RAW_DOMAINS = new Set(['zha', 'zwave_js', 'matter', 'deconz', 'modbus', 'knx', 'esphome']);
+/** The services of the script domain itself; any other script.<name> starts the script of that name. */
+const SCRIPT_SERVICES = new Set(['turn_on', 'turn_off', 'toggle', 'reload']);
 /** Entity domains that are sensitive wherever they turn up: as a target, inside a group or scene, or named in service data. */
 const SENSITIVE_MEMBER_DOMAINS = new Set(['lock', 'alarm_control_panel', 'siren', 'valve', 'lawn_mower', 'camera', ...EXTRA_CONFIRM_DOMAINS]);
 const ENTITY_ID_RE = /^[a-z][a-z0-9_]*\.[a-z0-9_]+$/;
 const GARAGE_CLASSES = new Set(['garage', 'gate', 'door']);
-const SECURITY_NAME = /\b(alarm|security|siren|camera|cam|doorbell|motion detection|person detection|antitheft|anti theft|guard|lock|intrusion|surveillance|privacy|recording|rtsp|reolink|floodlight detection)\b/i;
+const SECURITY_NAME = /\b(alarms?|security|sirens?|cameras?|cams?|doorbells?|motion detection|person detection|antitheft|anti theft|guard|locks?|intrusion|surveillance|privacy|recording|rtsp|reolink|floodlight detection)\b/i;
+/** Names that say a thing opens, unlocks or disarms. For a script, a scene or a relay the name is the only clue there is. */
+const OPENS_NAME = /\b(unlock|unlatch|disarm|opener|garage doors?|gates?|(open|close|raise|lower)( \w+){0,3} (garage|doors?|gates?))\b/i;
+/** ... unless it is plainly something beside the door: a light, a sensor, a reminder. */
+const BESIDE_DOOR = /\b(lights?|lamps?|led|sensor|reminder|notification|notify|alert)\b/i;
+const opensSomething = (text: string) => OPENS_NAME.test(text) && (/\b(unlock|unlatch|disarm|opener)\b/i.test(text) || !BESIDE_DOOR.test(text));
 /** Buttons that restart, reset or wipe a device: one press is not undoable. */
 const RISKY_BUTTON = /\b(restart|reboot|factory|reset|format|erase|wipe|shut ?down|power off|unpair|remove|garage|gate|opener|unlock|unlatch|siren|alarm|disarm)\b/i;
 /** Services that make a speaker talk. At night they need a clear yes: someone is asleep. */
 const truthy = (v: unknown) => v === true || v === 1 || (typeof v === 'string' && ['true', '1', 'on', 'yes'].includes(v.trim().toLowerCase()));
 const isTtsMedia = (id: unknown) => typeof id === 'string' && /^media-source:\/\/tts\b|\/api\/tts_proxy\/|^tts:/i.test(id.trim());
 const isSpeech = (a: PlannedAction) => a.domain === 'tts' || a.domain === 'assist_satellite'
+  || (a.domain !== 'script' && /^(say|speak|announce|.*_say|.*_announcement)$/.test(a.service))
+  || (a.domain === 'notify' && ['tts', 'announce'].includes(String(a.data?.data?.type ?? '')))
   || (a.domain === 'media_player' && a.service === 'play_media' && (truthy(a.data?.announce) || isTtsMedia(a.data?.media_content_id) || isTtsMedia(a.data?.media?.media_content_id)));
 /** Quiet hours (default 22:00 to 07:00, HA_MCP_QUIET_HOURS), on the clock of HA_MCP_TZ or, when that is unset, of the machine this server runs on. */
 const hourIn = (now: Date): number => {
@@ -49,16 +60,25 @@ const spaced = (v: { name: string; entity_id: string }) => `${v.name} ${v.entity
 interface Policy { deny_entities: string[]; confirm_entities: string[]; allow_entities: string[] }
 let policy: Policy = { deny_entities: [], confirm_entities: [], allow_entities: [] };
 let policyMtime = -1;
+/** Why policy.json could not be used, or null. A broken file must never read as "no rules": every write is refused until it is fixed. */
+let policyError: string | null = null;
+const POLICY_KEYS = ['deny_entities', 'confirm_entities', 'allow_entities'] as const;
 function loadPolicy(): Policy {
-  let m = 0; try { m = statSync(POLICY_FILE).mtimeMs; } catch { /* no policy file */ }
+  let m = 0; try { m = statSync(POLICY_FILE).mtimeMs; } catch { /* no policy file: no extra rules */ }
   if (m !== policyMtime) {
-    policyMtime = m;
-    try { const j = JSON.parse(readFileSync(POLICY_FILE, 'utf8')); policy = { deny_entities: arr(j.deny_entities), confirm_entities: arr(j.confirm_entities), allow_entities: arr(j.allow_entities) }; }
-    catch { policy = { deny_entities: [], confirm_entities: [], allow_entities: [] }; }
+    policyMtime = m; policyError = null;
+    const next: Policy = { deny_entities: [], confirm_entities: [], allow_entities: [] };
+    if (m) try {
+      const j = JSON.parse(readFileSync(POLICY_FILE, 'utf8'));
+      if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error('it must be one JSON object');
+      for (const k of POLICY_KEYS) if (j[k] !== undefined) { if (!Array.isArray(j[k]) || j[k].some((x: unknown) => typeof x !== 'string')) throw new Error(`"${k}" must be a list of entity ids or patterns`); next[k] = j[k]; }
+    } catch (e) { policyError = String((e as Error).message).split('\n')[0]!.slice(0, 160); }
+    policy = next;
   }
   return policy;
 }
-const arr = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []);
+/** The policy.json pattern that denies this entity, if any (for writes that are not service calls, such as an automation that names it). */
+export const deniedByPolicy = (id: string): boolean => matches(loadPolicy().deny_entities, id);
 function glob(pattern: string, id: string): boolean {
   return new RegExp('^' + pattern.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$').test(id);
 }
@@ -98,7 +118,7 @@ function membersOf(entities: EntityView[], lookup?: (id: string) => EntityView |
   return out;
 }
 /** Entity ids that appear anywhere in service data, as keys or values (scene.apply {entities:{...}}, snapshot lists, templated targets). */
-function idsInData(data: unknown): string[] {
+export function idsInData(data: unknown): string[] {
   const out = new Set<string>(); let budget = 2000;
   const walk = (v: unknown, depth: number): void => {
     if (budget-- <= 0 || depth > 8) return;
@@ -112,6 +132,11 @@ function idsInData(data: unknown): string[] {
 
 export function classify(a: PlannedAction, peers?: (deviceId: string) => string[], lookup?: (id: string) => EntityView | undefined): Verdict {
   const full = `${a.domain}.${a.service}`;
+  // script.<name> starts that script without naming it as a target: judge it as the script it is
+  if (a.domain === 'script' && !SCRIPT_SERVICES.has(a.service)) {
+    const id = `script.${a.service}`;
+    a = { ...a, entities: [...a.entities, lookup?.(id) ?? { entity_id: id, domain: 'script', name: a.service.replace(/_/g, ' '), state: 'unknown', attributes: {}, area_id: null, area: null, floor: null, device_id: null, device: null, aliases: [], labels: [], hidden: false, category: null, last_changed: '' }] };
+  }
   if (READ_ONLY) return { level: 'deny', reason: 'this server is in read-only mode (HA_MCP_READONLY=1)' };
   if (HASSIO_ADDON_CONFIRM.has(full)) {
     const key = a.service.startsWith('app_') ? 'app' : 'addon', keys = Object.keys(a.data ?? {}), slug = a.data?.[key];
@@ -121,15 +146,20 @@ export function classify(a: PlannedAction, peers?: (deviceId: string) => string[
   if (DENY_DOMAINS.has(a.domain)) return { level: 'deny', reason: a.domain === 'hassio' ? `${full} is not available through this server (only add-on restart, start and stop are, with a yes)` : `${a.domain}.* is not available through this server` };
   if (DENY_SERVICES.has(full)) return { level: 'deny', reason: `${full} is not available through this server` };
   const p = loadPolicy();
+  if (policyError) return { level: 'deny', reason: `policy.json cannot be read, so its rules cannot be applied and nothing is changed until it is fixed: ${policyError}` };
   const denied = a.entities.filter((e) => matches(p.deny_entities, e.entity_id));
   if (denied.length) return { level: 'deny', reason: `blocked by policy.json: ${denied.map((e) => e.entity_id).join(', ')}` };
 
   const reasons: string[] = [];
-  if (CONFIRM_SERVICES.has(full)) reasons.push(`${full} affects the whole system`);
+  if (CONFIRM_SERVICES.has(full) || a.service.startsWith('reload')) reasons.push(`${full} affects the whole system`);
   if (CONFIRM_DOMAINS.has(a.domain)) reasons.push(`${a.domain} is a security domain`);
   if (CONFIRM_ANY_DOMAINS.has(a.domain)) reasons.push(`${full} hands a free-text request to another assistant, which acts on its own`);
+  if (RAW_DOMAINS.has(a.domain)) reasons.push(`${full} talks to devices directly, so what it reaches cannot be checked`);
+  if (full === 'media_player.play_media' && /^(custom|routine|skill)$/i.test(String(a.data?.media_content_type ?? ''))) reasons.push('this hands a spoken command or routine to a voice assistant');
+  if (!a.entities.length && !reasons.length && opensSomething(a.service.replace(/_/g, ' '))) reasons.push(`${full} looks like it opens, unlocks or disarms something`);
   // what the call really reaches: members of the groups and scenes it targets, and any entity named inside its data
-  for (const [id, via] of membersOf(a.entities, lookup)) {
+  const members = membersOf(a.entities, lookup);
+  for (const [id, via] of members) {
     if (matches(p.deny_entities, id)) return { level: 'deny', reason: `blocked by policy.json: ${id} (inside ${via})` };
     if (matches(p.allow_entities, id)) continue;
     const why = matches(p.confirm_entities, id) ? 'marked confirm in policy.json' : sensitiveIndirect(id, peers, lookup);
@@ -147,6 +177,9 @@ export function classify(a: PlannedAction, peers?: (deviceId: string) => string[
     if (matches(p.confirm_entities, e.entity_id)) { reasons.push(`${e.entity_id} is marked confirm in policy.json`); continue; }
     if (CONFIRM_DOMAINS.has(e.domain)) { if (!CONFIRM_DOMAINS.has(a.domain)) reasons.push(`${e.entity_id} is a ${e.domain}`); continue; }
     if (e.domain === 'cover' && isSecurityEntity(e)) { reasons.push(`${e.entity_id} is a garage door or gate`); continue; }
+    // running a script or scene is never "just switching it on": what it does is hidden behind its name
+    if ((e.domain === 'script' || e.domain === 'scene') && a.service !== 'turn_off' && (SECURITY_NAME.test(spaced(e)) || opensSomething(spaced(e)))) { reasons.push(`${e.entity_id} looks like it acts on a lock, door, garage, alarm or camera`); continue; }
+    if (['switch', 'input_boolean', 'remote'].includes(e.domain) && opensSomething(spaced(e))) { reasons.push(`${e.entity_id} looks like it operates a door, gate or lock`); continue; }
     if (isSecurityEntity(e, peers)) {
       // switching security gear ON (or arming) is fine; anything that could turn it off or change it needs confirmation
       if (!ON_SERVICES.has(a.service)) reasons.push(`${e.entity_id} is camera or security equipment and "${a.service}" can disable or change it`);
@@ -164,7 +197,10 @@ export function classify(a: PlannedAction, peers?: (deviceId: string) => string[
     for (const e of a.entities) if (RISKY_BUTTON.test(spaced(e))) reasons.push(`${e.entity_id} restarts, resets or operates a door`);
   }
   if (isSpeech(a) && quietHours()) reasons.push(`it is night (${hh(QUIET_HOURS[0])} to ${hh(QUIET_HOURS[1])}) and this speaks out loud in the house`);
-  if (a.entities.length > LIMITS.bulkConfirm) reasons.push(`this touches ${a.entities.length} entities at once (more than ${LIMITS.bulkConfirm})`);
+  // a group or scene counts as what is in it
+  const isGroup = (v?: EntityView) => Array.isArray(v?.attributes?.entity_id) && v!.attributes.entity_id.length > 0;
+  const reached = new Set([...a.entities.filter((e) => !isGroup(e)).map((e) => e.entity_id), ...[...members.keys()].filter((id) => !isGroup(lookup?.(id)))]);
+  if (reached.size > LIMITS.bulkConfirm) reasons.push(`this touches ${reached.size} entities at once (more than ${LIMITS.bulkConfirm})`);
   if (a.domain === 'homeassistant' && ['turn_off', 'toggle'].includes(a.service) && !a.entities.length) reasons.push('homeassistant.turn_off without explicit entities');
   return reasons.length ? { level: 'confirm', reasons: [...new Set(reasons)] } : { level: 'allow' };
 }
@@ -185,14 +221,16 @@ export function issueConfirmToken(action: unknown, now = Date.now()): { token: s
 }
 /** Tokens that already approved one run, until they would have expired anyway: an approval is good for exactly one action. */
 const usedTokens = new Map<string, number>();
-export function checkConfirmToken(token: unknown, action: unknown, now = Date.now()): { ok: true } | { ok: false; error: string } {
+/** Checks a token and, unless `spend` is false, uses it up. Callers that can still be refused after the check (rate limit, log not writable) check first and call spendConfirmToken last, so a yes is only used up by a run. */
+export function checkConfirmToken(token: unknown, action: unknown, now = Date.now(), spend = true): { ok: true } | { ok: false; error: string } {
   if (typeof token !== 'string' || !/^[0-9a-z]+\.[A-Za-z0-9_-]{22}$/.test(token)) return { ok: false, error: 'missing or malformed confirm_token: call once without confirm to get the preview and its token' };
   const exp = parseInt(token.split('.')[0]!, 36);
   if (!Number.isFinite(exp) || exp < now) return { ok: false, error: 'confirm_token expired: ask for the preview again' };
   if (!safeEqual(token.split('.')[1]!, mac(canonical(action), exp))) return { ok: false, error: 'confirm_token does not match this exact action (the target or parameters changed since the preview): ask for the preview again' };
   for (const [t, e] of usedTokens) if (e < now) usedTokens.delete(t);
   if (usedTokens.has(token)) return { ok: false, error: 'confirm_token was already used once: an approval covers one action. Ask for the preview again and get a fresh yes' };
-  if (usedTokens.size > 5000) usedTokens.clear();
-  usedTokens.set(token, exp);
+  if (spend) spendConfirmToken(token);
   return { ok: true };
 }
+/** Marks a token as used. Entries leave when they would have expired; the write limits keep the map far below any size that matters. */
+export function spendConfirmToken(token: unknown): void { usedTokens.set(String(token), parseInt(String(token).split('.')[0]!, 36)); }

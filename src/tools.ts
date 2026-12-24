@@ -9,11 +9,11 @@ import { LIMITS, VERSION } from './config.js';
 import { Limiter } from './ratelimit.js';
 import { currentCtx } from './context.js';
 import { audit, assertAuditWritable, findWrite, newWriteId, recentWrites } from './audit.js';
-import { checkConfirmToken, issueConfirmToken } from './safety.js';
-import { executeAction, matchesSnapshot, restorePlan, snapshotOf, verdictFor, writeGate, type ActionResult } from './actions.js';
-import { describe, domainOf, isLamp, isOn, type EntityView, type Home, type TargetSpec } from './home.js';
+import { checkConfirmToken, deniedByPolicy, issueConfirmToken, spendConfirmToken } from './safety.js';
+import { executeAction, executeBatch, matchesSnapshot, restorePlan, snapshotOf, verdictFor, writeGate, type ActionRequest, type ActionResult } from './actions.js';
+import { describe, domainOf, isLamp, isOn, oneLine, type EntityView, type Home, type TargetSpec } from './home.js';
 import { getHistory, getLogbook, getStatistics, parseWhen } from './history.js';
-import { automationIndex, backupAutomation, checkShape, deleteAutomationConfig, diffYaml, getAutomationConfig, newAutomationId, normalize, parseConfig, saveAutomationConfig, toYaml, validateWithHa } from './automations.js';
+import { automationIndex, backupAutomation, checkShape, deleteAutomationConfig, diffYaml, getAutomationConfig, namesIn, newAutomationId, readsTrigger, reviewAutomation, normalize, parseConfig, saveAutomationConfig, toYaml, validateWithHa } from './automations.js';
 import { DANGER, RO, WR, confirmShape, entityRef, makeTool } from './toolkit.js';
 import { actionOut, clip, entityData, entityLine, entityRow, fail, failTarget, failWith, groupedRows, out, trimAttrs, type Card, type Row, type Stat } from './cards.js';
 import { matchOption, registerMoreTools, scrub, wrongKind } from './tools-more.js';
@@ -213,7 +213,7 @@ export function registerTools(server: McpServer, home: Home): string[] {
     if (e <= s) return failWith('invalid_argument', 'end must be after start. "start" is how long ago the window begins, e.g. "6h".');
     if (e.getTime() - s.getTime() > 14 * 86400_000) return failWith('window_too_large', 'The logbook is limited to 14 days per call. Use a later start, or ha_history with period "day" for long spans.', { max_days: 14 });
     const lb = await getLogbook(ha, s, e, ids, limit);
-    return out(`${lb.total} entries${lb.total > limit ? ` (newest ${limit} shown)` : ''}, ${s.toISOString()} → ${e.toISOString()}\n` + lb.entries.map((x) => `${x.when} | ${x.name} | ${x.message}${x.by ? ` | by ${x.by}` : ''}`).join('\n'), { total: lb.total, entries: lb.entries },
+    return out(`${lb.total} entries${lb.total > limit ? ` (newest ${limit} shown)` : ''}, ${s.toISOString()} → ${e.toISOString()}\n` + lb.entries.map((x) => `${x.when} | ${oneLine(x.name)} | ${oneLine(x.message, 300)}${x.by ? ` | by ${oneLine(x.by)}` : ''}`).join('\n'), { total: lb.total, entries: lb.entries },
       { kind: 'log', title: 'Logbook', subtitle: `${lb.total} entries`, rows: lb.entries.slice(0, 30).map((x) => ({ label: x.name, value: x.message.slice(0, 60), sub: `${x.when}${x.by ? ' · ' + x.by : ''}` })),
         timeline: lb.entries.slice(0, 60).map((x) => ({ at: x.when, label: x.name, value: x.message.slice(0, 90), by: x.by })), empty: 'Nothing happened in this window.' });
   });
@@ -341,12 +341,13 @@ export function registerTools(server: McpServer, home: Home): string[] {
     if (a.color_name && !named) return failWith('invalid_option', `"${a.color_name}" is not a colour name that can be sent. Use a plain name (${COMMON_COLOURS.slice(0, 12).join(', ')}…), a white (${Object.keys(WHITES).slice(0, 5).join(', ')}), or rgb_color.`, { valid_options: [...COMMON_COLOURS, ...Object.keys(WHITES)] });
     const kelvin = a.color_temp_kelvin ?? named?.kelvin;
     const groups = new Map<string, EntityView[]>(); for (const v of r.entities) { const l = groups.get(v.domain); if (l) l.push(v); else groups.set(v.domain, [v]); }
-    const results: ActionResult[] = []; const skipped: string[] = [];
+    const results: ActionResult[] = []; const skipped: string[] = []; const reqs: ActionRequest[] = [];
+    const add = (domain: string, service: string, entities: EntityView[], data: Record<string, any>) => { reqs.push({ tool: 'ha_control', domain, service, entities, data }); };
     // the bulk rule is about the whole call: several kinds of device must not add up past the limit unnoticed
     if (groups.size > 1 && r.entities.length > LIMITS.bulkConfirm) return failWith('invalid_target', `That is ${r.entities.length} entities of ${groups.size} kinds in one call (more than ${LIMITS.bulkConfirm}). Nothing changed. Repeat once per kind with "domain" (${[...groups.keys()].join(', ')}), so each part gets its own preview and confirmation, or ask for a plan with ha_plan.`, { hint: 'Split the call by domain, or use ha_plan.' });
     for (const [domain, ents] of groups) {
       if (domain === 'scene' && a.action !== 'turn_on') { results.push({ status: 'error', action: `scene.${a.action}`, summary: 'Scenes can only be turned on (use ha_run). To undo one, turn the lights off or run another scene.', changes: [], error: 'not supported: scenes can only be turned on' }); continue; }
-      if (domain === 'vacuum') { if (a.action === 'toggle') { results.push({ status: 'error', action: 'vacuum.toggle', summary: 'A vacuum cannot be toggled: use turn_on (start cleaning) or turn_off (return to its dock).', changes: [], error: 'not supported: vacuum toggle' }); continue; } results.push(await act('ha_control', 'vacuum', a.action === 'turn_on' ? 'start' : 'return_to_base', ents, {}, a)); continue; }
+      if (domain === 'vacuum') { if (a.action === 'toggle') { results.push({ status: 'error', action: 'vacuum.toggle', summary: 'A vacuum cannot be toggled: use turn_on (start cleaning) or turn_off (return to its dock).', changes: [], error: 'not supported: vacuum toggle' }); continue; } add('vacuum', a.action === 'turn_on' ? 'start' : 'return_to_base', ents, {}); continue; }
       if (domain === 'light' && a.action === 'turn_on' && lightOpt) {
         // lights differ in what they can do, and "warmer" starts from each light's own tone: plan per light, then send one call per distinct plan
         const plans = new Map<string, { data: Record<string, any>; ents: EntityView[] }>(); let effectMiss: string[] | null = null;
@@ -373,15 +374,17 @@ export function registerTools(server: McpServer, home: Home): string[] {
         if (!plans.size && effectMiss) return failWith('invalid_option', `"${a.effect}" is not an effect of ${ents.length === 1 ? ents[0]!.name : 'these lights'}. Effects: ${effectMiss.join(', ')}. Repeat with one of them.`, { valid_options: effectMiss });
         // splitting a big target into small calls must not slip under the bulk-change confirmation
         if (plans.size > 1 && ents.length > LIMITS.bulkConfirm) return failWith('invalid_argument', `That is ${ents.length} lights with different capabilities or tones, more than can be adjusted relative to each one in a single call. Do it one area at a time.`);
-        for (const p of plans.values()) results.push(await act('ha_control', 'light', 'turn_on', p.ents, p.data, a));
+        for (const p of plans.values()) add('light', 'turn_on', p.ents, p.data);
         continue;
       }
       let service: string = a.action; const data: Record<string, any> = {};
       if (domain === 'cover') service = a.action === 'turn_on' ? 'open_cover' : a.action === 'turn_off' ? 'close_cover' : 'toggle';
       if (domain === 'light' && a.transition !== undefined) data.transition = a.transition;
       if (domain === 'fan' && a.action === 'turn_on' && a.percentage !== undefined) data.percentage = a.percentage;
-      results.push(await act('ha_control', domain, service, ents, data, a));
+      add(domain, service, ents, data);
     }
+    // all parts together: one sensitive part means nothing runs before the yes, so a repeat with the token never runs a part twice
+    if (reqs.length) results.push(...await executeBatch(home, reqs, a));
     if (!results.length) return failWith('unsupported', `Nothing was changed: ${skipped.join('; ')}. ha_get_state with attributes=true shows what each light supports.`, { skipped });
     const o = actionOut(results, a.action.replace('_', ' '));
     const offline = r.entities.filter((v) => v.state === 'unavailable');
@@ -476,8 +479,7 @@ export function registerTools(server: McpServer, home: Home): string[] {
       if (a.preset_mode) { const o = option(a.preset_mode, at.operation_list, 'operation mode'); if (o.err) return o.err; plan.push(['set_operation_mode', { operation_mode: o.value }]); }
     }
     if (!plan.length) return failWith('invalid_argument', `Nothing to set on ${who} (now ${describe(v)}): give temperature, hvac_mode, preset_mode, fan_mode or humidity.`);
-    const results: ActionResult[] = [];
-    for (const [service, data, settleMs] of plan) results.push(await act('ha_climate', d, service, [v], data, a, settleMs ? { settleMs } : {}));
+    const results = await executeBatch(home, plan.map(([service, data, settleMs]) => ({ tool: 'ha_climate', domain: d, service, entities: [v], data, ...(settleMs ? { settleMs } : {}) })), a);
     const o = actionOut(results, d === 'climate' ? 'Thermostat' : d === 'humidifier' ? 'Humidifier' : 'Water heater');
     if (d === 'climate' && a.temperature !== undefined && (a.hvac_mode ?? v.state) === 'off' && o.structuredContent.status === 'done') o.content[0].text += `\nNote: ${v.name} is off, so it will not heat or cool to ${a.temperature} until hvac_mode is set (heat, cool…).`;
     return o;
@@ -569,7 +571,12 @@ export function registerTools(server: McpServer, home: Home): string[] {
     { const w = wrongKind(r.entities, ['automation'], 'an automation'); if (w) return w; }
     if (r.entities.length > 1) return failWith('ambiguous_entity', `"${a.automation}" matches ${r.entities.length} automations: ${r.entities.slice(0, 6).map((v) => `${v.entity_id} (${v.name})`).join(', ')}. Repeat with one entity id.`, { candidates: toCandidates(r.entities) });
     const svc = a.action === 'enable' ? 'turn_on' : a.action === 'disable' ? 'turn_off' : 'trigger';
-    return actionOut([await act('ha_automation_control', 'automation', svc, r.entities, a.action === 'trigger' ? { skip_condition: a.skip_condition ?? true } : {}, a)], `${a.action} automation`);
+    const o = actionOut([await act('ha_automation_control', 'automation', svc, r.entities, a.action === 'trigger' ? { skip_condition: a.skip_condition ?? true } : {}, a)], `${a.action} automation`);
+    if (a.action === 'trigger' && o.structuredContent.status !== 'blocked') {
+      const id = r.entities[0]!.attributes?.id; const cfg = id ? await getAutomationConfig(ha, String(id)).catch(() => null) : null;
+      if (cfg && readsTrigger(cfg)) { const note = 'This automation depends on the event that starts it (trigger.…, or a blueprint that reads it), and a run by hand has no such event: those steps can fail or do nothing. To test it, cause the real event (turn the knob, press the button).'; o.content[0].text += `\nNote: ${note}`; o.structuredContent.note = note; }
+    }
+    return o;
   });
 
   tool('ha_automation_save', {
@@ -596,19 +603,24 @@ export function registerTools(server: McpServer, home: Home): string[] {
     const afterYaml = toYaml(normalize(stored));
     const diff = diffYaml(beforeYaml, afterYaml, String(next.alias));
     if (existing && !diff) return out(`No change: ${existing.alias} already matches this config.`, { status: 'unchanged', id }, { kind: 'diff', title: existing.alias, subtitle: 'No change', diff: afterYaml });
+    const review = reviewAutomation(home, next);
+    const had = new Set(prevCfg ? namesIn(prevCfg) : []); const denied = namesIn(next).filter((x) => deniedByPolicy(x) && !had.has(x));
+    if (denied.length) { audit({ tool: 'ha_automation_save', result: 'blocked', action: existing ? 'automation.edit' : 'automation.create', data: { id, alias: next.alias }, error: `names entities denied by policy.json: ${denied.join(', ')}`, sensitive: true }); return failWith('blocked', `Not saved: ${denied.join(', ')} ${denied.length === 1 ? 'is' : 'are'} denied by policy.json, so an automation written from here may not use ${denied.length === 1 ? 'it' : 'them'} either. Do not retry another way.`); }
+    const warnings = review.length ? `\nTell the person this first. The automation will do these without asking again:\n${review.map((x) => `- ${x}`).join('\n')}` : '';
     const bound = { op: 'automation_save', id, yaml: afterYaml, create: !existing };
     const action = existing ? 'automation.edit' : 'automation.create';
     if (!a.confirm) {
       const t = issueConfirmToken(bound);
       audit({ tool: 'ha_automation_save', result: 'preview', action, entities: existing ? [existing.entity_id] : [], data: { id, alias: next.alias }, sensitive: true });
-      return out(`NOT SAVED. ${existing ? `Proposed edit to "${existing.alias}"` : `Proposed new automation "${next.alias}"`} (id ${id}); Home Assistant validated it. Show this diff to the person, and after a clear yes repeat the identical call with confirm=true and confirm_token="${t.token}" (valid 5 minutes).\n${diff}`,
-        { status: 'needs_confirmation', ok: false, requires_confirmation: true, id, create: !existing, diff, yaml: afterYaml, confirm_token: t.token, expires_at: t.expiresAt },
-        { kind: 'diff', title: existing ? `Edit: ${existing.alias}` : `New: ${next.alias}`, subtitle: 'Not saved yet. Approve in chat to apply.', tone: 'warn', diff });
+      return out(`NOT SAVED. ${existing ? `Proposed edit to "${existing.alias}"` : `Proposed new automation "${next.alias}"`} (id ${id}); Home Assistant validated it. Show this diff to the person, and after a clear yes repeat the identical call with confirm=true and confirm_token="${t.token}" (valid 5 minutes).${warnings}\n${diff}`,
+        { status: 'needs_confirmation', ok: false, requires_confirmation: true, id, create: !existing, diff, yaml: afterYaml, warnings: review, confirm_token: t.token, expires_at: t.expiresAt },
+        { kind: 'diff', title: existing ? `Edit: ${existing.alias}` : `New: ${next.alias}`, subtitle: 'Not saved yet. Approve in chat to apply.', tone: 'warn', ...(review.length ? { hint: review.join(' · ').slice(0, 400) } : {}), diff });
     }
-    const chk = checkConfirmToken(a.confirm_token, bound);
+    const chk = checkConfirmToken(a.confirm_token, bound, Date.now(), false);
     if (!chk.ok) { audit({ tool: 'ha_automation_save', result: 'blocked', action, data: { id }, error: chk.error, sensitive: true }); return failWith('confirm_token_invalid', `Not saved: ${chk.error}.`, { hint: 'Call again without confirm for a fresh preview and token.' }); }
     const gate = writeGate(); if (gate) { audit({ tool: 'ha_automation_save', result: gate.status, action, data: { id }, error: gate.error, sensitive: true }); return failWith(gate.status === 'rate_limited' ? 'rate_limited' : 'read_only', `Not saved: ${gate.error}.`); }
     assertAuditWritable();
+    spendConfirmToken(a.confirm_token);
     const backup = beforeYaml ? backupAutomation(id, beforeYaml) : undefined;
     const write_id = newWriteId();
     try { await saveAutomationConfig(ha, id, stored); }
@@ -636,10 +648,11 @@ export function registerTools(server: McpServer, home: Home): string[] {
         { status: 'needs_confirmation', ok: false, requires_confirmation: true, id: f.id, alias: f.alias, yaml, confirm_token: t.token, expires_at: t.expiresAt },
         { kind: 'confirm', title: `Delete “${f.alias}”?`, subtitle: 'Nothing deleted yet. Approve in chat to proceed.', tone: 'danger', diff: yaml });
     }
-    const chk = checkConfirmToken(a.confirm_token, bound);
+    const chk = checkConfirmToken(a.confirm_token, bound, Date.now(), false);
     if (!chk.ok) { audit({ tool: 'ha_automation_delete', result: 'blocked', action: 'automation.delete', data: { id: f.id }, error: chk.error, sensitive: true }); return failWith('confirm_token_invalid', `Not deleted: ${chk.error}.`, { hint: 'Call again without confirm for a fresh preview and token.' }); }
     const gate = writeGate(); if (gate) { audit({ tool: 'ha_automation_delete', result: gate.status, action: 'automation.delete', data: { id: f.id }, error: gate.error, sensitive: true }); return failWith(gate.status === 'rate_limited' ? 'rate_limited' : 'read_only', `Not deleted: ${gate.error}.`); }
     assertAuditWritable();
+    spendConfirmToken(a.confirm_token);
     const backup = backupAutomation(f.id, yaml);
     const write_id = newWriteId();
     try { await deleteAutomationConfig(ha, f.id); }
@@ -658,15 +671,21 @@ export function registerTools(server: McpServer, home: Home): string[] {
     if (w.result !== 'ok' || !w.before) return failWith('unsupported', `Write ${a.write_id} (${w.action}, ${w.result === 'ok' ? 'done' : w.result}) recorded no earlier state, so there is nothing to put back.${w.result !== 'ok' ? ' It did not change anything.' : ''}`);
     if (w.action.startsWith('automation.') && (w.before as any).yaml) return failWith('unsupported', 'An automation change is undone by saving the previous version: pass the earlier YAML (in ha_recent_writes, or the backup file named in that result) to ha_automation_save.');
     if (w.action === 'registry.update') return failWith('unsupported', `A name, area or alias change is undone with ha_registry_update: call it with the previous values ${JSON.stringify(w.before).slice(0, 400)} (area_id null means area "none").`, { previous: w.before });
-    const results: ActionResult[] = []; const skipped: string[] = [];
+    const skipped: string[] = []; const steps = new Map<string, ActionRequest>();
     for (const [id, prior] of Object.entries(w.before as Record<string, any>)) {
       const v = home.view(id); if (!v) { skipped.push(`${id} (gone)`); continue; }
-      if (matchesSnapshot(snapshotOf(ha.states.get(id)), prior)) { skipped.push(`${v.name} (already as before)`); continue; }
-      const plan = restorePlan(id, prior); if (!plan.length) { skipped.push(`${v.name} (cannot restore a ${domainOf(id)} or prior state was ${prior?.state})`); continue; }
-      for (const step of plan) results.push(await executeAction(home, { tool: 'ha_undo', domain: step.domain, service: step.service, entities: [home.view(id)!], data: step.data, confirm: a.confirm, confirm_token: a.confirm_token, dry_run: a.dry_run, note: `undo ${a.write_id}`, settleMs: 2500 }));
+      const now = snapshotOf(ha.states.get(id));
+      if (matchesSnapshot(now, prior, domainOf(id))) { skipped.push(domainOf(id) === 'media_player' && now?.state !== prior?.state ? `${v.name} (volume is as before; what was playing cannot be put back)` : `${v.name} (already as before)`); continue; }
+      const plan = restorePlan(id, prior, now); if (!plan.length) { skipped.push(`${v.name} (cannot restore a ${domainOf(id)} or prior state was ${prior?.state})`); continue; }
+      // entities that go back the same way share one call; the step number keeps "mode, then temperature" in order
+      for (const [i, step] of plan.entries()) {
+        const key = JSON.stringify([i, step.domain, step.service, step.data]); const same = steps.get(key);
+        if (same) same.entities.push(v); else steps.set(key, { tool: 'ha_undo', domain: step.domain, service: step.service, entities: [v], data: step.data, note: `undo ${a.write_id}`, settleMs: 2500 });
+      }
     }
-    if (!results.length) return out(`Nothing to undo for ${a.write_id}: ${skipped.join('; ') || 'no entities'}.`, { status: 'unchanged', skipped }, { kind: 'action', title: 'Nothing to undo', subtitle: skipped.join('; ').slice(0, 160) });
-    const o = actionOut(results, `Undo ${w.action}`);
+    if (!steps.size) return out(`Nothing to undo for ${a.write_id}: ${skipped.join('; ') || 'no entities'}.`, { status: 'unchanged', skipped }, { kind: 'action', title: 'Nothing to undo', subtitle: skipped.join('; ').slice(0, 160) });
+    const reqs = [...steps].sort((x, y) => JSON.parse(x[0])[0] - JSON.parse(y[0])[0]).map(([, r]) => r);
+    const o = actionOut(await executeBatch(home, reqs, a), `Undo ${w.action}`);
     if (skipped.length) { o.content[0].text += `\nSkipped: ${skipped.join('; ')}`; o.structuredContent.skipped = skipped; }
     return o;
   });

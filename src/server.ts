@@ -6,6 +6,7 @@ import { registerIntel } from './intel/index.js';
 import { registerTools } from './tools.js';
 import { registerResources } from './resources.js';
 import { registerPrompts } from './prompts.js';
+import { cardsNow, registerShow } from './toolkit.js';
 
 export const INSTRUCTIONS = [
   'Home Assistant for one home. State is live (websocket cache), so reads are instant and current.',
@@ -23,14 +24,18 @@ export const INSTRUCTIONS = [
   'Resources: ha://overview, ha://intel/status, ha://intel/anomalies, ha://intel/room/{area_id}, ha://areas, ha://area/{area_id}, ha://entity/{entity_id}, ha://domain/{domain}, ha://automations, ha://todo, ha://unassigned, ha://writes/recent; entity, area, overview and intel resources publish updates to subscribers.',
 ].join('\n');
 
+/** Only true, and only sent, when plain reads draw no card. */
+const SHOW_NOTE = 'Cards: reads draw nothing in the chat, so check state as often as you need. When the person asked to see something, call ha_show with that read tool and its arguments.';
+
 export function createFactory(home: Home, cardHtml: string): () => McpServer {
   return () => {
     const server = new McpServer(
       { name: 'home-assistant-mcp', title: 'Home Assistant', version: VERSION },
-      { instructions: INSTRUCTIONS, capabilities: { resources: { subscribe: true, listChanged: true }, tools: { listChanged: false }, prompts: { listChanged: false } } } as any,
+      { instructions: cardsNow() === 'actions' ? `${INSTRUCTIONS}\n${SHOW_NOTE}` : INSTRUCTIONS, capabilities: { resources: { subscribe: true, listChanged: true }, tools: { listChanged: false }, prompts: { listChanged: false } } } as any,
     );
     registerTools(server, home);
     registerIntel(server, home);
+    registerShow(server, home);
     registerResources(server, home, cardHtml);
     registerPrompts(server);
     return server;

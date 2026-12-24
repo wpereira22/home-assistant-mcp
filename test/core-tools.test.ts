@@ -56,7 +56,7 @@ describe('tool surface', () => {
       expect(x.description!.length, `${x.name} description`).toBeGreaterThan(60);
       expect(x.description!.length, `${x.name} description is tight`).toBeLessThan(1300);
       expect(x.description, `${x.name} has an example`).toMatch(/Examples?:/);
-      expect((x as any)._meta?.ui?.resourceUri ?? (x as any)._meta?.['ui/resourceUri']).toBeTruthy();
+      expect(!!(x as any)._meta?.ui?.resourceUri, `${x.name} draws a card`).toBe(!x.annotations!.readOnlyHint && x.name !== 'ha_todo');
     }
     const ro = (n: string) => tools.find((x) => x.name === n)!.annotations!;
     for (const n of ['ha_calendar', 'ha_weather', 'ha_error_log', 'ha_overview', 'ha_history']) expect(ro(n).readOnlyHint, n).toBe(true);

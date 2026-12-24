@@ -226,3 +226,29 @@ describe('strict arguments', () => {
     expect(r.isError).toBeFalsy(); expect(text(r)).toMatch(/Kitchen/);
   });
 });
+
+describe('cards', () => {
+  const RESOURCE = 'ui://ha/card.html';
+  const listed = async (query = '', headers: Record<string, string> = {}) => {
+    const r = await fetch(`${base}/ha/${SECRET}/mcp${query}`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) });
+    const body = await r.text(); return JSON.parse(/^\s*\{/.test(body) ? body : /^data: ?(.*)$/m.exec(body)![1]!).result.tools as any[];
+  };
+  const drawing = (tools: any[]) => tools.filter((x) => x._meta?.ui?.resourceUri || x._meta?.['ui/resourceUri']).map((x) => x.name);
+  it('a read asks for no card; a change, a plan and ha_show do', async () => {
+    const tools = await listed(); const d = drawing(tools);
+    for (const n of ['ha_overview', 'ha_get_state', 'ha_search', 'ha_brief', 'ha_health', 'ha_history', 'ha_todo']) expect(d, n).not.toContain(n);
+    for (const n of ['ha_control', 'ha_security', 'ha_automation_save', 'ha_plan', 'ha_plan_run', 'ha_undo', 'ha_show']) expect(d, n).toContain(n);
+    expect(tools.every((x) => x._meta.ui.visibility.includes('app'))).toBe(true); // the card view refreshes itself through ha_get_state
+  });
+  it('a connection can turn every card off, or back on, for itself', async () => {
+    expect(drawing(await listed('?cards=none'))).toEqual([]); expect(drawing(await listed('', { 'x-ha-mcp-cards': 'none' }))).toEqual([]);
+    const all = await listed('?cards=all'); expect(drawing(all).length).toBe(all.length); expect(all.map((x) => x.name)).not.toContain('ha_show');
+  });
+  it('ha_show runs a read and hands back its card, checks the arguments, and never changes a list', async () => {
+    const r: any = await modern.callTool({ name: 'ha_show', arguments: { tool: 'ha_overview', args: { area: 'Kitchen' } } });
+    expect(r.structuredContent.card).toMatchObject({ kind: 'entities', title: 'Kitchen' });
+    const bad: any = await modern.callTool({ name: 'ha_show', arguments: { tool: 'ha_overview', args: { room: 'Kitchen' } } }); expect(bad.isError).toBe(true);
+    const n = t.mock.calls.length; const todo: any = await modern.callTool({ name: 'ha_show', arguments: { tool: 'ha_todo', args: { action: 'add', item: 'x' } } }); expect(todo.isError).toBe(true); expect(t.mock.calls.length).toBe(n);
+  });
+  it('the resource the cards point at is still served', async () => { expect((await modern.readResource({ uri: RESOURCE })).contents.length).toBe(1); });
+});

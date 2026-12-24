@@ -23,6 +23,8 @@ export type TargetResult =
   | { ok: false; error: string; candidates?: Candidate[]; code?: TargetCode; hint?: string };
 
 export const norm = (s: string) => String(s ?? '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/['’]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+/** Text that came from the house (a device name, a to-do item, a song title) as one plain line: no line breaks, control, zero-width or text-direction characters, cut to `max`. It can then not pose as a line of this server's own. */
+export const oneLine = (s: unknown, max = 120): string => { const t = String(s ?? '').replace(/[\p{Cc}\u2028\u2029]+/gu, ' ').replace(/\p{Cf}/gu, '').replace(/ {2,}/g, ' ').trim(); return t.length > max ? t.slice(0, max - 1) + '…' : t; };
 export const domainOf = (entityId: string) => entityId.slice(0, entityId.indexOf('.'));
 const ENTITY_ID_RE = /^[a-z_]+\.[a-z0-9_]+$/;
 
@@ -167,13 +169,13 @@ export class Home {
       const areaId = reg?.area_id ?? dev?.area_id ?? null;
       const area = areaId ? this.ha.areas.get(areaId) : undefined;
       const floor = area?.floor_id ? this.ha.floors.get(area.floor_id) : undefined;
-      const name = String(reg?.name || s.attributes?.friendly_name || reg?.original_name || s.entity_id);
-      const aliases = (reg?.aliases ?? []).filter(Boolean);
+      const name = oneLine(reg?.name || s.attributes?.friendly_name || reg?.original_name) || s.entity_id;
+      const aliases = (reg?.aliases ?? []).filter(Boolean).map((x) => oneLine(x));
       const domain = domainOf(s.entity_id);
       const view: Static = {
         entity_id: s.entity_id, domain, name,
-        area_id: areaId, area: area?.name ?? null, floor: floor?.name ?? null,
-        device_id: reg?.device_id ?? null, device: dev ? String(dev.name_by_user || dev.name || '') || null : null,
+        area_id: areaId, area: area ? oneLine(area.name) : null, floor: floor ? oneLine(floor.name) : null,
+        device_id: reg?.device_id ?? null, device: dev ? oneLine(dev.name_by_user || dev.name) || null : null,
         aliases, labels: (reg?.labels ?? []).map((l) => this.ha.labels.get(l)?.name ?? l),
         hidden: !!(reg?.hidden_by || reg?.disabled_by), category: reg?.entity_category ?? null,
       };
@@ -216,7 +218,7 @@ export class Home {
     if (!st) { this.dirty = true; this.rebuild(); st = this.static.get(entityId); if (!st) return null; }
     // a rename that arrives as a state attribute (no registry event) must refresh the name indexes too
     const reg = this.ha.entityReg.get(entityId);
-    const fresh = String(reg?.name || s.attributes?.friendly_name || reg?.original_name || entityId);
+    const fresh = oneLine(reg?.name || s.attributes?.friendly_name || reg?.original_name) || entityId;
     if (fresh !== st.name) { st = { ...st, name: fresh }; this.static.set(entityId, st); this.dirty = true; }
     const v: EntityView = { ...st, state: s.state, attributes: s.attributes ?? {}, last_changed: s.last_changed };
     this.views.set(entityId, { s, v });
@@ -610,7 +612,7 @@ export class Home {
 
 /** Compact human description of a state, by domain. */
 export function describe(v: { domain: string; state: string; attributes: Record<string, any> }): string {
-  const a = v.attributes ?? {}; const s = v.state;
+  const a = v.attributes ?? {}; const s = oneLine(v.state, 255);
   switch (v.domain) {
     case 'light': {
       if (s !== 'on') return s;
@@ -631,7 +633,7 @@ export function describe(v: { domain: string; state: string; attributes: Record<
     }
     case 'media_player': {
       const parts = [s];
-      if (a.media_title) parts.push(`"${String(a.media_title).slice(0, 60)}"${a.media_artist ? ' – ' + String(a.media_artist).slice(0, 40) : ''}`);
+      if (a.media_title) parts.push(`"${oneLine(a.media_title, 60)}"${a.media_artist ? ' – ' + oneLine(a.media_artist, 40) : ''}`);
       if (a.source) parts.push(`src ${a.source}`);
       if (typeof a.volume_level === 'number') parts.push(`vol ${Math.round(a.volume_level * 100)}%${a.is_volume_muted ? ' muted' : ''}`);
       return parts.join(' ');
@@ -646,7 +648,7 @@ export function describe(v: { domain: string; state: string; attributes: Record<
     case 'timer': return s === 'active' && a.finishes_at ? `active until ${a.finishes_at}` : s === 'paused' && a.remaining ? `paused ${a.remaining} left` : s;
     case 'todo': return /^\d+$/.test(s) ? `${s} open` : s;
     case 'update': return s === 'on' ? `update available${a.installed_version && a.latest_version ? ` ${a.installed_version} → ${a.latest_version}` : ''}` : s === 'off' ? 'up to date' : s;
-    case 'calendar': return s === 'on' ? `event now${a.message ? `: ${String(a.message).slice(0, 60)}` : ''}` : s === 'off' && a.message ? `next: ${String(a.message).slice(0, 60)}` : s;
+    case 'calendar': return s === 'on' ? `event now${a.message ? `: ${oneLine(a.message, 60)}` : ''}` : s === 'off' && a.message ? `next: ${oneLine(a.message, 60)}` : s;
     default: return s;
   }
 }

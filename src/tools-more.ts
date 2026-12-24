@@ -4,9 +4,9 @@
 import { z } from 'zod';
 import { DEFAULT_TODO_LIST } from './config.js';
 import { audit, assertAuditWritable, newWriteId } from './audit.js';
-import { checkConfirmToken, issueConfirmToken } from './safety.js';
+import { checkConfirmToken, issueConfirmToken, spendConfirmToken } from './safety.js';
 import { executeAction, verdictFor, writeGate, type ActionResult } from './actions.js';
-import { describe, norm, type EntityView, type Home } from './home.js';
+import { describe, norm, oneLine, type EntityView, type Home } from './home.js';
 import { RO, WR, confirmShape, entityRef, type ToolFn } from './toolkit.js';
 import { actionOut, explainHaError, failTarget, failWith, out, type Row, type TimelineItem, type ToolOut } from './cards.js';
 
@@ -69,7 +69,7 @@ export function registerMoreTools(tool: ToolFn, home: Home): void {
   };
   const todoOut = (list: EntityView, items: TodoItem[], head: string, showDone: boolean, extra: Record<string, unknown> = {}): ToolOut => {
     const open = items.filter((i) => i.status === 'needs_action'), done = items.filter((i) => i.status === 'completed');
-    const line = (i: TodoItem) => `[${i.status === 'completed' ? 'x' : ' '}] ${i.summary}${i.due ? ` (due ${i.due})` : ''}${i.description ? ` | ${i.description.slice(0, 120)}` : ''}`;
+    const line = (i: TodoItem) => `[${i.status === 'completed' ? 'x' : ' '}] ${oneLine(i.summary, 255)}${i.due ? ` (due ${i.due})` : ''}${i.description ? ` | ${oneLine(i.description)}` : ''}`;
     const shown = showDone ? [...open, ...done] : open;
     const rows: Row[] = shown.slice(0, 60).map((i) => ({ label: i.summary, sub: [i.due ? `due ${i.due}` : '', i.description?.slice(0, 80) ?? ''].filter(Boolean).join(' · ') || undefined, group: i.status === 'completed' ? 'Done' : 'Open', on: i.status !== 'completed', chip: i.status === 'completed' ? 'done' : undefined, todo: { list: list.entity_id, item: i.uid || i.summary, done: i.status === 'completed' } }));
     return out(`${head}${list.name} (${list.entity_id}): ${open.length} open, ${done.length} done.\n${shown.map(line).join('\n') || 'Nothing on the list.'}${!showDone && done.length ? `\n(${done.length} done hidden; include_completed=true shows them)` : ''}`,
@@ -183,7 +183,7 @@ export function registerMoreTools(tool: ToolFn, home: Home): void {
     const when = (x: (typeof list)[number]) => (x.all_day ? 'all day' : `${clock(new Date(x.start))} to ${clock(new Date(x.end))}`);
     const span = `${day(s)} to ${day(new Date(e.getTime() - 1))}`;
     const rows: Row[] = list.slice(0, 60).map((x) => ({ label: x.summary, value: when(x), sub: [x.location, cals.length > 1 ? x.calendar : '', x.description?.slice(0, 90)].filter(Boolean).join(' · ') || undefined, group: day(at(x)) }));
-    return out(`${plural(list.length, 'event')} ${span}${a.query ? ` matching "${a.query}"` : ''}${failed.length ? ` (could not read ${failed.join(', ')})` : ''}.\n` + list.map((x) => `${day(at(x))} | ${when(x)} | ${x.summary}${x.location ? ` @ ${x.location}` : ''}${cals.length > 1 ? ` | ${x.calendar}` : ''}${x.description ? ` | ${x.description.slice(0, 140)}` : ''}`).join('\n'),
+    return out(`${plural(list.length, 'event')} ${span}${a.query ? ` matching "${a.query}"` : ''}${failed.length ? ` (could not read ${failed.join(', ')})` : ''}.\n` + list.map((x) => `${day(at(x))} | ${when(x)} | ${oneLine(x.summary, 200)}${x.location ? ` @ ${oneLine(x.location)}` : ''}${cals.length > 1 ? ` | ${x.calendar}` : ''}${x.description ? ` | ${oneLine(x.description, 140)}` : ''}`).join('\n'),
       { start: s.toISOString(), end: e.toISOString(), count: list.length, events: list, calendars: cals.map((c) => c.entity_id), ...(failed.length ? { unreadable: failed } : {}) },
       { kind: 'calendar', title: cals.length === 1 ? cals[0]!.name : 'Calendar', subtitle: `${plural(list.length, 'event')} · ${span}`, rows, empty: 'Nothing scheduled in this window.' });
   });
@@ -406,11 +406,12 @@ export function registerMoreTools(tool: ToolFn, home: Home): void {
         { status: 'needs_confirmation', ok: false, requires_confirmation: true, error_code: 'needs_confirmation', changes: bound.changes, confirm_token: t.token, expires_at: t.expiresAt },
         { kind: 'confirm', title: 'Confirmation needed', subtitle: `Update ${plural(changes.length, 'entity record')}`, tone: 'warn', rows, footer: 'Nothing has changed. Approve in chat to proceed.', error_code: 'needs_confirmation' });
     }
-    const chk = checkConfirmToken(a.confirm_token, bound);
+    const chk = checkConfirmToken(a.confirm_token, bound, Date.now(), false);
     if (!chk.ok) { audit({ tool: 'ha_registry_update', result: 'blocked', action: 'registry.update', entities: changes.map((c) => c.entity_id), error: chk.error, sensitive: true }); return failWith('confirm_token_invalid', `Not changed: ${chk.error}.`, { hint: 'Call again without confirm for a fresh preview and token.' }); }
     const gate = writeGate();
     if (gate) { audit({ tool: 'ha_registry_update', result: gate.status, action: 'registry.update', entities: changes.map((c) => c.entity_id), error: gate.error, sensitive: true }); return failWith(gate.status === 'rate_limited' ? 'rate_limited' : 'read_only', `Not changed: ${gate.error}.`); }
     assertAuditWritable();
+    spendConfirmToken(a.confirm_token);
     const write_id = newWriteId(); const done: Change[] = [];
     try {
       for (const c of changes) {

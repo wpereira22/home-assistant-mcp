@@ -1,11 +1,11 @@
 // Loopback-only HTTP front door: the MCP endpoint lives at /ha/<256-bit secret>/mcp
 // (exact path, constant-time compare, plain 404 otherwise, repeated bad paths get blocked), with per-client and global
-// rate limits, a Host allowlist and Origin check. If the server is published at all, the tunnel or reverse proxy (the author used
+// rate limits and a Host allowlist. Any Origin may call: the secret path is the credential. If the server is published at all, the tunnel or reverse proxy (the author used
 // Tailscale Funnel on :443) forwards only that exact path here.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import type { McpHttpHandler } from '@modelcontextprotocol/server';
-import { BIND, LIMITS, PORT, VERSION } from './config.js';
+import { BIND, LIMITS, PORT, VERSION, cardMode } from './config.js';
 import { connectorMtime, connectorPath, readConnector, safeEqual } from './secrets.js';
 import { hit } from './ratelimit.js';
 import { requestCtx } from './context.js';
@@ -14,7 +14,7 @@ import { log } from './log.js';
 const CORS: Record<string, string> = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'POST, GET, OPTIONS',
-  'access-control-allow-headers': 'content-type, accept, mcp-protocol-version, mcp-session-id, mcp-method, mcp-name, last-event-id, x-ha-mcp-client',
+  'access-control-allow-headers': 'content-type, accept, mcp-protocol-version, mcp-session-id, mcp-method, mcp-name, last-event-id, x-ha-mcp-client, x-ha-mcp-cards',
   'access-control-expose-headers': 'mcp-protocol-version',
   'access-control-max-age': '600',
 };
@@ -78,7 +78,7 @@ export function createHttp(opts: HttpOptions): { server: Server; listen: () => P
         else if (now - (badLogAt.get(key) || 0) > 60_000) { badLogAt.set(key, now); if (badLogAt.size > 2000) badLogAt.clear(); log(`http: bad path from ${key}`); }
         return plain404(req, res);
       }
-      // Host allowlist (DNS rebinding) and Origin sanity; the secret path is still the credential.
+      // Host allowlist (DNS rebinding); the secret path is still the credential.
       const host = String(req.headers.host || '').replace(/:\d+$/, '').toLowerCase();
       const hosts = new Set(['127.0.0.1', 'localhost', '[::1]', ...(publicHost ? [publicHost] : []), ...(opts.allowedHosts ?? [])]);
       if (!hosts.has(host)) { req.resume(); return json(res, 403, rpcErr(-32000, 'forbidden host')); }
@@ -88,7 +88,7 @@ export function createHttp(opts: HttpOptions): { server: Server; listen: () => P
       if (declared > LIMITS.bodyMax) { req.resume(); return json(res, 413, rpcErr(-32600, 'request body too large'), { connection: 'close' }); }
       for (const [k, v] of Object.entries(CORS)) res.setHeader(k, v);
       res.setHeader('cache-control', 'no-store');
-      await requestCtx.run({ client: key, source: viaProxy(req) ? 'public' : 'local' }, () => node(req, res));
+      await requestCtx.run({ client: key, source: viaProxy(req) ? 'public' : 'local', cards: cardMode(url.searchParams.get('cards') ?? req.headers['x-ha-mcp-cards']) }, () => node(req, res));
     })().catch((e) => {
       log(`http: handler error: ${String((e as Error)?.message ?? e).slice(0, 300)}`);
       if (!res.headersSent) json(res, 500, rpcErr(-32603, 'internal error')); else res.end();

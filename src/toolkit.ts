@@ -1,10 +1,11 @@
 // Shared pieces every tool module uses: the registration helper (one output schema, one ui card, one error path),
 // common input shapes and annotations, and the dependencies handed to feature modules.
 import { z } from 'zod';
-import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
 import type { McpServer } from '@modelcontextprotocol/server';
 import type { Home } from './home.js';
-import { CARD_URI, explainHaError, fail, type ToolOut } from './cards.js';
+import { CARD_URI, explainHaError, fail, failWith, type ToolOut } from './cards.js';
+import { CARDS, type CardMode } from './config.js';
+import { currentCtx } from './context.js';
 
 export const OUT = z.looseObject({ ok: z.boolean(), summary: z.string() });
 export const entityRef = z.union([z.string().min(1).max(200), z.array(z.string().min(1).max(200)).min(1).max(60)])
@@ -32,14 +33,26 @@ const OFFLINE_OK = new Set(['ha_health', 'ha_recent_writes']);
 /** Unknown argument names are an error, not silently dropped: a wrong key ("area" where the tool says "room") must not quietly widen the scope. */
 const strict = (s: any) => (typeof s?.strict === 'function' ? s.strict() : s);
 
+/** Reads that are the thing a person is asked to approve or asked to see, so they keep their card. */
+const CARD_READS = new Set(['ha_plan', 'ha_show']);
+/** Not marked read-only because it can also change a list, but most calls only look at one. */
+const MOSTLY_READS = new Set(['ha_todo']);
+/** Does this tool ask the client for a card? */
+export const drawsCard = (name: string, annotations: Record<string, boolean>, mode: CardMode): boolean =>
+  mode === 'all' || (mode === 'actions' && (CARD_READS.has(name) || (annotations.readOnlyHint !== true && !MOSTLY_READS.has(name))));
+/** The card choice for the request being served: the connection's own, else HA_MCP_CARDS. */
+export const cardsNow = (): CardMode => currentCtx().cards ?? CARDS;
+/** The reads ha_show can put on screen, per server object. */
+const shows = new WeakMap<object, Map<string, { input: any; run: (args: any) => Promise<ToolOut> }>>();
+
 /** Returns the `tool(name, cfg, handler)` registrar: declared output schema, ui card, and errors turned into clear tool results. */
 export function makeTool(server: McpServer, home: Home, names: string[] = []): ToolFn {
+  const mode = cardsNow();
+  const readers = shows.get(server) ?? new Map(); shows.set(server, readers);
   return (name, cfg, handler) => {
     names.push(name);
-    (registerAppTool as any)(server, name, {
-      title: cfg.title, description: cfg.description, inputSchema: strict(cfg.input), outputSchema: OUT, annotations: { title: cfg.title, ...cfg.annotations },
-      _meta: { ui: { resourceUri: CARD_URI } },
-    }, async (args: any) => {
+    const input = strict(cfg.input);
+    const run = async (args: any): Promise<ToolOut> => {
       try {
         if (!home.ha.connected && !OFFLINE_OK.has(name)) return fail('Home Assistant is not reachable from this server right now (websocket down). The server keeps retrying; try again in a moment or call ha_health.', { error_code: 'ha_unreachable', hint: 'Try again in a moment, or call ha_health.' });
         return await handler(args);
@@ -51,6 +64,33 @@ export function makeTool(server: McpServer, home: Home, names: string[] = []): T
         const help = code === 'internal_error' ? 'The server hit an unexpected error. If this was a change, ha_recent_writes shows whether anything was written; otherwise try once more.' : code === 'invalid_argument' ? 'Fix the argument and call again.' : x.help;
         return fail(`${name} failed: ${raw}. ${help}`, { error_code: code, hint: help });
       }
-    });
+    };
+    if ((cfg.annotations.readOnlyHint || MOSTLY_READS.has(name)) && !CARD_READS.has(name)) readers.set(name, { input, run });
+    // Without a resourceUri the client draws nothing. visibility stays on for all, because the card view itself calls ha_get_state to refresh its rows.
+    // Both spellings of the uri are set: older hosts read the flat key.
+    const card = drawsCard(name, cfg.annotations, mode);
+    (server.registerTool as any)(name, {
+      title: cfg.title, description: cfg.description, inputSchema: input, outputSchema: OUT, annotations: { title: cfg.title, ...cfg.annotations },
+      _meta: { ui: { ...(card ? { resourceUri: CARD_URI } : {}), visibility: ['model', 'app'] }, ...(card ? { 'ui/resourceUri': CARD_URI } : {}) },
+    }, mode === 'none' ? async (args: any) => { const r = await run(args); delete r.structuredContent.card; return r; } : run);
   };
+}
+
+/** ha_show: the same reads, with a card, for when the person should see the answer. Registered last, and only when plain reads draw nothing. */
+export function registerShow(server: McpServer, home: Home): void {
+  if (cardsNow() !== 'actions') return;
+  const readers = shows.get(server); if (!readers?.size) return;
+  const names = [...readers.keys()].sort() as [string, ...string[]];
+  makeTool(server, home)('ha_show', {
+    title: 'Show it on a card',
+    description: 'Runs one of the read tools and draws the answer as a card in the chat. The read tools themselves draw nothing, so use them for your own checks and use this when the person asked to see something ("show me the house", "show me the front door camera", "put the list up"). Changes nothing. Examples: {tool:"ha_overview"}; {tool:"ha_camera_snapshot", args:{camera:"front door"}}.',
+    input: z.object({ tool: z.enum(names).describe('The read tool to run.'), args: z.record(z.string(), z.unknown()).default({}).describe('Its arguments, exactly as that tool takes them.') }),
+    annotations: RO,
+  }, async ({ tool, args }) => {
+    const t = readers.get(tool)!;
+    if (MOSTLY_READS.has(tool) && args.action !== undefined && args.action !== 'list') return failWith('invalid_argument', `ha_show only looks. To change the list call ${tool} itself.`, { hint: `Call ${tool} directly.` });
+    const p = t.input.safeParse(args);
+    if (!p.success) return failWith('invalid_argument', `${tool} did not accept those arguments: ${p.error.issues.slice(0, 4).map((i: any) => `${i.path.join('.') || 'args'}: ${i.message}`).join('; ')}.`);
+    return t.run(p.data);
+  });
 }

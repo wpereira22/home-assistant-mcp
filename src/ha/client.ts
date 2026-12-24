@@ -40,7 +40,7 @@ export class HaClient implements HaApi {
         const conn = await createConnection({ auth, setupRetry: 0 });
         this.conn = conn;
         this.haVersion = conn.haVersion;
-        conn.addEventListener('ready', () => { this.connected = true; this.log('ha: websocket reconnected'); void this.loadAll(); });
+        conn.addEventListener('ready', () => { void this.refreshAfterReconnect(conn); });
         conn.addEventListener('disconnected', () => { this.connected = false; this.log('ha: websocket disconnected, retrying'); });
         conn.addEventListener('reconnect-error', (_c: unknown, err: unknown) => { if (err === ERR_INVALID_AUTH) this.log('ha: token rejected (invalid auth)'); });
         await conn.subscribeEvents((ev: any) => this.onStateChanged(ev), 'state_changed');
@@ -54,10 +54,21 @@ export class HaClient implements HaApi {
         this.log(`ha: connected to Home Assistant ${this.haVersion} (${this.states.size} entities, ${this.areas.size} areas, ${this.devices.size} devices)`);
       } catch (e) {
         const code = typeof e === 'number' ? e : (e as Error)?.message;
+        // a connection that opened but could not load the house is not a connection: drop it, or this loop would end here with nothing working
+        try { this.conn?.close(); } catch { /* already closed */ }
+        this.conn = null; this.connected = false;
         this.log(`ha: connect failed (${code === ERR_INVALID_AUTH ? 'invalid auth' : String(code).slice(0, 120)}); retry in ${Math.round(delay / 1000)}s`);
         await new Promise((r) => setTimeout(r, delay));
         delay = Math.min(delay * 2, 60000);
       }
+    }
+  }
+
+  /** Back online only once the cache is fresh: until then a name could resolve to, or a preview could show, how the house was before the gap. */
+  private async refreshAfterReconnect(conn: Connection): Promise<void> {
+    while (!this.stopped && this.conn === conn) {
+      try { await this.loadAll(); this.connected = true; this.log('ha: websocket reconnected'); return; }
+      catch (e) { this.log(`ha: reconnected, but could not read the house (${String((e as Error)?.message ?? e).slice(0, 120)}); trying again`); await new Promise((r) => setTimeout(r, 5000)); }
     }
   }
 
@@ -81,11 +92,14 @@ export class HaClient implements HaApi {
   private async loadServices(): Promise<void> { try { this.services = (await getServices(this.conn!)) as any; } catch { /* keep */ } }
   private async loadRegistries(): Promise<void> {
     const conn = this.conn!;
-    const list = async <T>(type: string): Promise<T[]> => { try { return await conn.sendMessagePromise<T[]>({ type }); } catch { return []; } };
+    // A list that could not be read keeps its last good copy. An empty one would forget which switches belong to a camera, and the safety rules with it.
+    let failed = 0;
+    const list = async <T>(type: string, last: Map<string, T>): Promise<T[]> => { try { return await conn.sendMessagePromise<T[]>({ type }); } catch { failed++; return [...last.values()]; } };
     const [areas, floors, devices, ents, labels] = await Promise.all([
-      list<HaArea>('config/area_registry/list'), list<HaFloor>('config/floor_registry/list'), list<HaDevice>('config/device_registry/list'),
-      list<HaEntityReg>('config/entity_registry/list'), list<HaLabel>('config/label_registry/list'),
+      list<HaArea>('config/area_registry/list', this.areas), list<HaFloor>('config/floor_registry/list', this.floors), list<HaDevice>('config/device_registry/list', this.devices),
+      list<HaEntityReg>('config/entity_registry/list', this.entityReg), list<HaLabel>('config/label_registry/list', this.labels),
     ]);
+    if (failed) { this.log(`ha: ${failed} of 5 registry lists could not be read; keeping the last ones and trying again`); this.scheduleRegistryReload(30_000); }
     this.areas = new Map(areas.map((a) => [a.area_id, a]));
     this.floors = new Map(floors.map((f) => [f.floor_id, f]));
     this.devices = new Map(devices.map((d) => [d.id, d]));
@@ -94,9 +108,9 @@ export class HaClient implements HaApi {
     this.registryRev++;
     for (const l of this.registryListeners) { try { l(); } catch { /* listener error */ } }
   }
-  private scheduleRegistryReload(): void {
+  private scheduleRegistryReload(delay = 1500): void {
     if (this.regTimer) return;
-    this.regTimer = setTimeout(() => { this.regTimer = null; if (this.conn && this.connected) void this.loadRegistries(); }, 1500);
+    this.regTimer = setTimeout(() => { this.regTimer = null; if (this.conn && this.connected) void this.loadRegistries(); }, delay);
   }
   private scheduleServicesReload(): void {
     if (this.svcTimer) return;

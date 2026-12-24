@@ -18,7 +18,8 @@ export function setAuditFile(f: string) { file = f; }
 export const newWriteId = () => `w_${Date.now().toString(36)}${randomBytes(3).toString('hex')}`;
 
 const REDACT = /^(code|pin|password|passcode|token|access_token|api_key|secret)$/i;
-function clean(v: unknown, depth = 0): unknown {
+/** A copy that is safe to log or show: codes and tokens hidden, long text and lists cut. */
+export function clean(v: unknown, depth = 0): unknown {
   if (depth > 6) return '…';
   if (typeof v === 'string') return v.length > 600 ? scrub(v.slice(0, 600)) + '…' : scrub(v);
   if (Array.isArray(v)) return v.slice(0, 100).map((x) => clean(x, depth + 1));
@@ -32,7 +33,7 @@ export function audit(rec: Omit<WriteRecord, 'ts' | 'client' | 'source' | 'id'> 
   const line: WriteRecord = { ...rec, id, ts: new Date().toISOString(), client: ctx.client, source: ctx.source, data: clean(rec.data), before: clean(rec.before) as any, after: clean(rec.after) as any, error: rec.error ? scrub(rec.error).slice(0, 500) : undefined };
   try {
     mkdirSync(dirname(file), { recursive: true });
-    try { if (statSync(file).size > MAX_BYTES) renameSync(file, `${file}.${new Date().toISOString().slice(0, 10)}.old`); } catch { /* first write */ }
+    try { if (statSync(file).size > MAX_BYTES) renameSync(file, `${file}.${new Date().toISOString().replace(/[:.]/g, '-')}.old`); } catch { /* first write */ }
     appendFileSync(file, JSON.stringify(line) + '\n', { mode: 0o600 });
   } catch (e) {
     process.stderr.write(`audit: could not write ${file}: ${(e as Error).message}\n`);

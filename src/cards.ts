@@ -3,6 +3,7 @@
 import { describe, isOn, stateLabel, type Candidate, type EntityView, type TargetResult } from './home.js';
 import type { ActionResult } from './actions.js';
 
+
 export type Tone = 'ok' | 'warn' | 'danger' | 'info';
 /** A level shown as a bar: brightness, volume, position, battery, a temperature inside its range, or a plain share. */
 export interface Bar { pct: number; kind?: 'brightness' | 'volume' | 'temperature' | 'position' | 'battery' | 'level'; label?: string; color?: string }
@@ -188,7 +189,7 @@ export function actionOut(results: ActionResult[], title: string): ToolOut {
   } else if (status === 'needs_confirmation') { error_code = 'needs_confirmation'; hint = 'Tell the person exactly what will happen; after a clear yes, repeat the identical call with confirm=true and the confirm_token.'; }
   const writeIds = results.map((r) => r.write_id).filter(Boolean) as string[];
   const card: Card = status === 'needs_confirmation'
-    ? { kind: 'confirm', title: 'Confirmation needed', subtitle: pending.flatMap((p) => p.reasons ?? []).join('; '), tone: 'warn', rows, chips: pending.map((p) => p.action), footer: 'Nothing has changed. Approve in chat to proceed.', hint, error_code }
+    ? { kind: 'confirm', title: 'Confirmation needed', subtitle: [...new Set(pending.flatMap((p) => p.reasons ?? []))].join('; '), tone: 'warn', rows, chips: [...new Set(pending.map((p) => p.action))], footer: results.some((r) => r.status === 'done') ? 'The other parts already ran. Approve this one in chat to proceed.' : 'Nothing has changed. Approve in chat to proceed.', hint, error_code }
     : { kind: 'action', title: status === 'done' ? (unverified ? 'Sent, not confirmed' : title) : status === 'preview' ? `Preview: ${title}` : 'Not done', tone: status === 'done' ? (unverified ? 'warn' : 'ok') : status === 'preview' ? 'info' : 'danger', rows, chips: results.map((r) => r.action), footer: writeIds.join(' '),
         ...(status === 'done' && writeIds.length === 1 && rows.length ? { undo: writeIds[0] } : {}), ...(hint ? { hint } : {}), ...(error_code ? { error_code } : {}),
         ...(status !== 'done' && status !== 'preview' && worst ? { subtitle: worst.summary.slice(0, 240) } : {}), ...(unverified ? { hint: 'Check with ha_get_state before saying it worked.' } : {}) };
@@ -197,7 +198,7 @@ export function actionOut(results: ActionResult[], title: string): ToolOut {
     actions: results.map((r) => ({ action: r.action, status: r.status, verified: r.verified, write_id: r.write_id, changes: r.changes, reasons: r.reasons, confirm_token: r.confirm_token, expires_at: r.expires_at, response: r.response, error: r.error })),
   };
   if (worst) data.error = worst.summary;
-  if (pending.length === 1) { data.confirm_token = pending[0]!.confirm_token; data.expires_at = pending[0]!.expires_at; data.requires_confirmation = true; }
+  if (pending.length && pending.every((p) => p.confirm_token === pending[0]!.confirm_token)) { data.confirm_token = pending[0]!.confirm_token; data.expires_at = pending[0]!.expires_at; data.requires_confirmation = true; }
   const o = out(text, data, card, { isError: !!worst });
   o.structuredContent.ok = data.ok;
   return o;
