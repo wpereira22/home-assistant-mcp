@@ -135,7 +135,7 @@ export class Home {
   private byNorm = new Map<string, string[]>();   // normalized name or alias -> entity ids
   private byCanon = new Map<string, string[]>();  // canonical words of a name or alias -> entity ids
   private byObj = new Map<string, string[]>();    // canonical words of the object id ("tv_3", "reading_lamp_1") -> entity ids
-  private byGlue = new Map<string, string[]>();   // name with the spaces taken out ("firepit" for "string lights") -> entity ids
+  private byGlue = new Map<string, string[]>();   // name with the spaces taken out ("nightstand" for "night stand") -> entity ids
   private areaByNorm = new Map<string, string>(); // normalized or canonical area name/alias -> area_id
   private floorByNorm = new Map<string, string>();
   private static: Map<string, Static> = new Map();
@@ -490,7 +490,7 @@ export class Home {
       return { ok: false, reason: 'ambiguous', query: ref, candidates: this.shortlist(p.pool, undefined, 8) };
     }
     if (phrase()) return ph!;
-    // the same letters with the spaces elsewhere ("string lights" for Firepit), then the object id ("tv_3", "play 5")
+    // the same letters with the spaces elsewhere ("night stand" for Nightstand), then the object id ("tv_3", "play 5")
     for (const ids of [this.byGlue.get(k.replace(/ /g, '')), this.byGlue.get(tokens.join('')), this.byObj.get(tokens.join(' '))]) {
       const p = this.pick(views(ids), domains);
       if (p.one) return { ok: true, entities: [p.one], how: 'name' };
@@ -501,12 +501,12 @@ export class Home {
     const words = tokens.filter((t) => !QUANT.has(t));
     const passes = (id: string, d: string) => (!domains?.length || domains.includes(d)) && allow(this.view(id));
     let scored = this.scoreAll(words, passes);
-    // "string lights" for Firepit: when no name holds every word, try the query with two neighbouring words joined
+    // "night stand" for Nightstand: when no name holds every word, try the query with two neighbouring words joined
     if (!scored.some((s) => s.full)) for (let i = 0; i + 1 < words.length; i++) {
       const alt = this.scoreAll([...words.slice(0, i), words[i]! + words[i + 1]!, ...words.slice(i + 2)], passes);
       if (alt.some((s) => s.full)) { scored = alt; break; }
     }
-    // "perimeter lights" means the light of that name before its power switch
+    // "garden lights" means the light of that name before its power switch
     if (kindDom) { for (const s of scored) if (s.domain !== kindDom) s.s *= 0.93; scored.sort((a, b) => b.s - a.s || a.cls - b.cls); }
     const full = scored.filter((s) => s.full);
     if (full.length) {
