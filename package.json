@@ -1,6 +1,7 @@
 {
   "name": "home-assistant-mcp",
   "version": "2.1.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "description": "Home Assistant MCP server with safety built in: live websocket cache, previews, confirmation tokens, write log and undo",

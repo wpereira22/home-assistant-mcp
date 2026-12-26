@@ -198,7 +198,7 @@ describe('ha_set_value', () => {
     expect(restart.sc.status).toBe('needs_confirmation'); expect(restart.sc.error_code).toBe('needs_confirmation'); expect(restart.text).toMatch(/restarts, resets or operates a door/); expect(restart.card).toMatchObject({ kind: 'confirm' });
     const cam = await h.call('ha_set_value', { entity: 'number.doorbell_volume', value: 10 });
     expect(cam.sc.status).toBe('needs_confirmation'); expect(h.mock.calls.length).toBe(before);
-    const wrongToken = await h.call('ha_set_value', { entity: 'router restart', confirm: true, confirm_token: restart.sc.confirm_token.replace(/.$/, 'x') });
+    const wrongToken = await h.call('ha_set_value', { entity: 'router restart', confirm: true, confirm_token: restart.sc.confirm_token.replace(/.$/, (c: string) => (c === 'x' ? 'y' : 'x')) });
     expect(wrongToken.isError).toBe(true); expect(wrongToken.sc.error_code).toBe('confirm_token_invalid'); expect(h.mock.calls.length).toBe(before);
     const yes = await h.call('ha_set_value', { entity: 'router restart', confirm: true, confirm_token: restart.sc.confirm_token });
     expect(yes.sc.status).toBe('done'); expect(h.mock.calls.length).toBe(before + 1);
